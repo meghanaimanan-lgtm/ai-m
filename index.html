@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>NeuroEvolution Bees FIXED</title>
+<style>
+body{margin:0;background:#111;color:#fff;font-family:Arial;overflow:hidden}
+#wrap{display:flex;height:100vh}
+#world{flex:3;background:#181818;cursor:crosshair}
+#ui{flex:1;background:#222;display:flex;flex-direction:column}
+canvas{display:block}
+.panel{padding:8px;border-bottom:1px solid #333}
+button{margin:2px}
+.small{font-size:12px}
+</style>
+</head>
+<body>
+
+<div id="wrap">
+<canvas id="world"></canvas>
+
+<div id="ui">
+
+<div class="panel">
+<button onclick="running=!running">Play/Pause</button>
+<button onclick="reset()">Reset</button>
+</div>
+
+<div class="panel small" id="stats"></div>
+
+<canvas id="nn" width="300" height="200"></canvas>
+<canvas id="graph" width="300" height="200"></canvas>
+
+</div>
+</div>
+
+<script>
+
+const c=document.getElementById("world");
+const ctx=c.getContext("2d");
+
+const nn=document.getElementById("nn");
+const nctx=nn.getContext("2d");
+
+const graph=document.getElementById("graph");
+const gctx=graph.getContext("2d");
+
+c.width=window.innerWidth*0.75;
+c.height=window.innerHeight;
+
+const POP=80;
+const LIFE=400;
+
+let generation=1;
+let frame=0;
+let running=true;
+
+let historyBest=[];
+let historyAvg=[];
+
+let target={x:600,y:300};
+
+let obstacles=[];
+let bees=[];
+
+function rand(a,b){return a+Math.random()*(b-a);}
+
+/* ================= NEURAL NETWORK ================= */
+
+class NN{
+
+constructor(){
+this.w1=Array.from({length:12},()=>Array.from({length:16},()=>rand(-1,1)));
+this.w2=Array.from({length:16},()=>Array.from({length:16},()=>rand(-1,1)));
+this.w3=Array.from({length:16},()=>Array.from({length:2},()=>rand(-1,1)));
+
+this.b1=Array(16).fill(0);
+this.b2=Array(16).fill(0);
+this.b3=Array(2).fill(0);
+}
+
+clone(){
+let n=new NN();
+n.w1=JSON.parse(JSON.stringify(this.w1));
+n.w2=JSON.parse(JSON.stringify(this.w2));
+n.w3=JSON.parse(JSON.stringify(this.w3));
+n.b1=[...this.b1];
+n.b2=[...this.b2];
+n.b3=[...this.b3];
+return n;
+}
+
+mutate(rate=0.1){
+let mutate=v=>Math.random()<rate?v+rand(-0.5,0.5):v;
+
+this.w1=this.w1.map(r=>r.map(mutate));
+this.w2=this.w2.map(r=>r.map(mutate));
+this.w3=this.w3.map(r=>r.map(mutate));
+
+this.b1=this.b1.map(mutate);
+this.b2=this.b2.map(mutate);
+this.b3=this.b3.map(mutate);
+}
+
+forward(inp){
+
+let h1=this.w1.map((col,j)=>{
+let s=this.b1[j];
+for(let i=0;i<inp.length;i++)s+=inp[i]*this.w1[i][j];
+return Math.tanh(s);
+});
+
+let h2=this.w2.map((col,j)=>{
+let s=this.b2[j];
+for(let i=0;i<h1.length;i++)s+=h1[i]*this.w2[i][j];
+return Math.tanh(s);
+});
+
+let out=this.w3.map((col,j)=>{
+let s=this.b3[j];
+for(let i=0;i<h2.length;i++)s+=h2[i]*this.w3[i][j];
+return Math.tanh(s);
+});
+
+return {h1,h2,out};
+}
+}
+
+/* ================= BEE ================= */
+
+class Bee{
+
+constructor(brain){
+this.x=60;
+this.y=c.height/2;
+this.a=0;
+this.brain=brain||new NN();
+
+this.bestDist=1e9;
+this.fitness=0;
+this.dead=false;
+}
+
+sense(){
+
+let arr=[];
+
+for(let i=0;i<8;i++){
+let ang=this.a+i*0.4-1.4;
+let d=0;
+
+for(let s=0;s<80;s+=5){
+let x=this.x+Math.cos(ang)*s;
+let y=this.y+Math.sin(ang)*s;
+
+if(hit(x,y)){d=s;break;}
+}
+
+arr.push(d/80);
+}
+
+arr.push((target.x-this.x)/c.width);
+arr.push((target.y-this.y)/c.height);
+
+while(arr.length<12)arr.push(0);
+
+return arr;
+}
+
+update(){
+
+if(this.dead)return;
+
+let inp=this.sense();
+let r=this.brain.forward(inp);
+
+let turn=r.out[0];
+let thrust=r.out[1];
+
+this.a+=turn*0.2;
+this.x+=Math.cos(this.a)*(2+thrust*2);
+this.y+=Math.sin(this.a)*(2+thrust*2);
+
+if(this.x<0||this.y<0||this.x>c.width||this.y>c.height)
+this.dead=true;
+
+if(hit(this.x,this.y))this.dead=true;
+
+let d=Math.hypot(target.x-this.x,target.y-this.y);
+
+if(d<this.bestDist)this.bestDist=d;
+
+this.fitness=1000/(this.bestDist+1);
+
+if(d<20){
+this.fitness+=5000;
+this.dead=true;
+}
+}
+
+draw(){
+ctx.fillStyle="gold";
+ctx.beginPath();
+ctx.arc(this.x,this.y,4,0,Math.PI*2);
+ctx.fill();
+}
+}
+
+/* ================= GA ================= */
+
+function tournament(){
+let best=null;
+for(let i=0;i<5;i++){
+let b=bees[Math.floor(Math.random()*bees.length)];
+if(!best||b.fitness>best.fitness)best=b;
+}
+return best;
+}
+
+function nextGen(){
+
+bees.sort((a,b)=>b.fitness-a.fitness);
+
+historyBest.push(bees[0].fitness);
+
+let avg=bees.reduce((s,b)=>s+b.fitness,0)/bees.length;
+historyAvg.push(avg);
+
+let next=[];
+
+// elitism
+next.push(new Bee(bees[0].brain.clone()));
+
+while(next.length<POP){
+
+let p1=tournament();
+let p2=tournament();
+
+let child=p1.brain.clone();
+
+// crossover simple
+for(let i=0;i<child.w1.length;i++)
+for(let j=0;j<child.w1[i].length;j++)
+if(Math.random()<0.5)
+child.w1[i][j]=p2.brain.w1[i][j];
+
+child.mutate();
+
+next.push(new Bee(child));
+}
+
+bees=next;
+generation++;
+frame=0;
+}
+
+/* ================= WORLD ================= */
+
+function hit(x,y){
+for(let o of obstacles){
+if(x>o.x&&x<o.x+o.w&&y>o.y&&y<o.y+o.h)
+return true;
+}
+return false;
+}
+
+function reset(){
+bees=[];
+for(let i=0;i<POP;i++)bees.push(new Bee());
+generation=1;
+historyBest=[];
+historyAvg=[];
+}
+
+reset();
+
+/* ================= DRAW ================= */
+
+function draw(){
+
+ctx.clearRect(0,0,c.width,c.height);
+
+// target
+ctx.fillStyle="lime";
+ctx.beginPath();
+ctx.arc(target.x,target.y,10,0,Math.PI*2);
+ctx.fill();
+
+// obstacles
+ctx.fillStyle="#555";
+for(let o of obstacles)
+ctx.fillRect(o.x,o.y,o.w,o.h);
+
+// bees
+for(let b of bees)b.draw();
+}
+
+/* ================= NN VIEW ================= */
+
+function drawNN(){
+
+nctx.clearRect(0,0,300,200);
+
+let b=bees[0];
+if(!b)return;
+
+let net=b.brain;
+
+for(let i=0;i<12;i++)
+for(let j=0;j<16;j++){
+let w=net.w1[i][j];
+nctx.strokeStyle=w>0?"cyan":"red";
+nctx.beginPath();
+nctx.moveTo(20,10+i*12);
+nctx.lineTo(120,10+j*10);
+nctx.stroke();
+}
+}
+
+/* ================= GRAPH ================= */
+
+function drawGraph(){
+
+gctx.clearRect(0,0,300,200);
+
+gctx.strokeStyle="lime";
+gctx.beginPath();
+
+for(let i=0;i<historyBest.length;i++){
+let x=i*3;
+let y=180-historyBest[i]/50;
+if(i==0)gctx.moveTo(x,y);
+else gctx.lineTo(x,y);
+}
+gctx.stroke();
+
+gctx.strokeStyle="cyan";
+gctx.beginPath();
+
+for(let i=0;i<historyAvg.length;i++){
+let x=i*3;
+let y=180-historyAvg[i]/50;
+if(i==0)gctx.moveTo(x,y);
+else gctx.lineTo(x,y);
+}
+gctx.stroke();
+}
+
+/* ================= LOOP ================= */
+
+function loop(){
+
+if(running){
+
+for(let b of bees)b.update();
+
+frame++;
+if(frame>LIFE)nextGen();
+}
+
+draw();
+drawNN();
+drawGraph();
+
+document.getElementById("stats").innerHTML=`
+Gen: ${generation}<br>
+Best: ${bees[0].fitness.toFixed(2)}<br>
+Alive: ${bees.filter(b=>!b.dead).length}
+`;
+
+requestAnimationFrame(loop);
+}
+
+loop();
+
+/* ================= INTERACTION ================= */
+
+let drag=false;
+
+c.addEventListener("mousedown",e=>{
+drag=true;
+obstacles.push({x:e.offsetX,y:e.offsetY,w:40,h:40});
+});
+
+c.addEventListener("mousemove",e=>{
+if(drag)
+obstacles.push({x:e.offsetX,y:e.offsetY,w:20,h:20});
+});
+
+c.addEventListener("mouseup",()=>drag=false);
+
+c.addEventListener("dblclick",e=>{
+target.x=e.offsetX;
+target.y=e.offsetY;
+});
+
+</script>
+
+</body>
+</html>
